@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "evogen-p"
+version = "1.0.0"
+description = "EvoGen-Pep: A unified generative model reconciles evolutionary constraints and sequence novelty in peptide design"
+readme = "README.md"
+requires-python = ">=3.10"
+
+dependencies = [
+	# Core
+	"scipy",
+	"torch",
+	"tqdm",
+
+	# Protein modeling libraries
+	"evodiff",
+	"fair-esm",                 # provides `import esm`
+	"sequence-models",          # provides `import sequence_models`
+	"setuptools",               # provides pkg_resources used by evodiff
+]
+
+
+[tool.uv]
+managed = true
+
+[tool.uv.extra-build-dependencies]
+torch-scatter = ["torch"]
