@@ -10,15 +10,18 @@ EvoGen-Pep accepts either an MSA or a single peptide sequence as input. For shal
 
 ## Methods
 
-### Data acquisition and processing
+### Training data
 
-**EvoGen-Pep training data**
+EvoGen-Pep was pre-trained on **257,706 MSAs containing approximately 225.6 million aligned sequences**. All MSAs were stored in A3M format and filtered to retain an alignment depth of at least 64.
 
-We assembled a general peptide dataset for the pre-training of EvoGen-Pep. The training dataset consisted of multiple sequence alignments (MSAs) in the A3M format, comprising (i) conventional MSAs constructed from peptide homologs and (ii) "vessel" MSAs- synthetic alignments in which each peptide was embedded into longer carrier sequences to increase alignment depth and contextual evolutionary signal.
+| Source | Construction | Retained MSAs | Aligned sequences |
+|---|---|---:|---:|
+| OpenFold | MSAs with representative sequences shorter than 50 aa | 174,885 | 143.5 million |
+| UniProtKB | Peptides of 2–20 aa aligned against UniRef30 using HHblits | 19,435 | 7.7 million |
+| Vessel MSAs | Short peptides mapped to longer carrier sequences, then aligned against UniRef30 using HHblits | 63,386 | 74.4 million |
+| **Total** | | **257,706** | **225.6 million** |
 
-First, we screened the OpenFold database for MSAs whose representative sequence was shorter than 50 residues, yielding approximately 1.19 million MSAs. Of these, 174,885 MSAs had a depth ≥64 and were retained and included in the pre-training dataset. Notably, only over 7,000 representatives were <20 amino acids, indicating under-representation of very short peptides. To enrich this length range, we retrieved 2–20 aa peptide sequences from UniProtKB (n=127,784) and built MSAs against UniRef30 using HHblits. After filtering for depth ≥64, totally 19,435 MSAs were retained and included in the pre-training dataset.
-
-We further augmented short peptides using vessel MSAs: sequences (2–20 aa) that failed to produce an MSA were deduplicated against the retained set and used as queries in batch BLASTP (NCBI BLAST+) against a local UniRef100 subset containing sequences <200 aa (64 threads; E-value threshold 1e5). For each query, we selected the 100%-identity hit with the highest bit score as its carrier (vessel) sequence—i.e., a longer protein containing the exact peptide. These carrier sequences were then aligned against UniRef30 with HHblits3 to construct A3M MSAs. This procedure yielded 84,942 vessel MSAs, of which 63,386 had depth ≥64 and were retained and included in the pre-training dataset. In total, the training dataset comprised 317,883 MSAs.
+For vessel MSAs, short peptides without an MSA were deduplicated against the retained set and searched against UniRef100 sequences shorter than 200 aa using BLASTP (E-value threshold: 10⁵). The highest-bit-score hit containing the complete peptide at 100% identity was selected as its carrier sequence.
 
 ## Project structure
 
