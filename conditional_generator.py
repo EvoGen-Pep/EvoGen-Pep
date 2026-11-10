@@ -39,9 +39,11 @@ def main():
     parser.add_argument('--selection_type', type=str, default='MaxHamming', 
                        choices=['MaxHamming', 'random'], help='MSA selection strategy')
     parser.add_argument('--seed', action='store_true',help='Random seed for reproducibility')
-    parser.add_argument('--fill', action='store_true',help='Fill non-query masks')
+    parser.add_argument('--fill', action='store_true',help='Fill non-query masks for multi-sequence inputs; single-sequence inputs are always filled')
     
     args = parser.parse_args()
+    if args.n_sequences < 2:
+        parser.error("--n_sequences must be at least 2 for conditional generation")
     
     # Set random seeds for reproducibility
     if args.seed:

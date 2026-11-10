@@ -111,7 +111,7 @@ To use the EvoGen-Pep system, you need Python 3.11 and a few essential libraries
     - `--max_seq_len` (int, default=50) : Maximum sequence length
     - `--n_sequences` (int, default=64) : Number of sequences per MSA
     - `--device` (str, default='cuda') : Device to use for generation
-    - `--seed` (int, optional) : Random seed for reproducibility
+    - `--seed` (flag) : Use a fixed random seed (42)
 
 2. **Controlled peptide design**
 
@@ -121,8 +121,7 @@ To use the EvoGen-Pep system, you need Python 3.11 and a few essential libraries
            --config_path ./configs/config.json \
            --model_path ./evogen_p/model/model_weight/evogen_p.tar \
            --output_path ./outputs/example_conditional_generated \
-           --input_path ./examples/MSAs/MSA_EXAMPLE_hhblits
-           --total_sequences 10 \
+           --input_path ./examples/MSAs/MSA_EXAMPLE_hhblits \
            --min_seq_len 5 \
            --max_seq_len 50 \
            --batch_size 10 \
@@ -141,7 +140,9 @@ To use the EvoGen-Pep system, you need Python 3.11 and a few essential libraries
     - `--n_sequences` (int, default=64) : Number of sequences per MSA
     - `--device` (str, default='cuda') : Device to use for generation
     - `--selection_type` (str, default='MaxHamming') : MSA selection strategy
-    - `--seed` (int, optional) : Random seed for reproducibility
+    - `--seed` (flag) : Use a fixed random seed (42)
+
+For a single-sequence A3M input, the model automatically fills synthetic homolog rows while retaining the query, then generates a new query conditioned on those rows. This applies even without `--fill`; `--n_sequences` must be at least 2. For deeper MSAs, `--fill` optionally fills missing non-query entries. Filling is autoregressive and adds inference time.
 
 3. **Peptides evolution**
     This project provides a region-focused peptide evolution prediction approach. Based on the evo_designer.py script in the project root, a reference command is as follows:
@@ -150,7 +151,7 @@ To use the EvoGen-Pep system, you need Python 3.11 and a few essential libraries
            --config_path ./configs/config.json \
            --model_path ./evogen_p/model/model_weight/evogen_p.tar \
            --output_path ./outputs/example_conditional_generated \
-           --input_path ./examples/MSAs/MSA_EXAMPLE_hhblits
+           --input_path ./examples/MSAs/MSA_EXAMPLE_hhblits/EXAMPLE.a3m \
            --position 1,2,3,4,5 \
            --n_sequences 64 \
            --device cuda \
@@ -160,12 +161,39 @@ To use the EvoGen-Pep system, you need Python 3.11 and a few essential libraries
     - `--config_path` (str, default='./configs/config.json') : Path to config.json
     - `--model_path` (str, required) : Path to model weights
     - `--output_path` (str, required) : Output directory folder for results
-    - `--input_path` (str, required) : The path to the directory folder containing MSA files
+    - `--input_path` (str, required) : Path to a single A3M file
     - `--position` (str, required) : A single index "42" or comma-separated "10,20,30"
     - `--n_sequences` (int, default=64) : Number of sequences per MSA
     - `--device` (str, default='cuda') : Device to use for generation
     - `--selection_type` (str, default='MaxHamming') : MSA selection strategy
-    - `--seed` (int, optional) : Random seed for reproducibility
+    - `--seed` (flag) : Use a fixed random seed (42)
+
+### Multi-GPU training
+
+Run training from the repository root after preparing the A3M dataset and its `openfold_lengths.npz`, `openfold_depths.npz`, and `openfold_gap_depths.npz` indices:
+
+```bash
+uv run python -m evogen_p.train \
+    --config_path ./configs/config.json \
+    --mask_map ./configs/mask_map_MSA_merged_datatrainblastfinal.json \
+    --dataset /path/to/prepared_training_data \
+    --out_path ./outputs/training \
+    --gpus 2 --offset 0
+```
+
+`--gpus` is the number of local CUDA workers; `--offset` selects the first visible CUDA device. Each worker uses device `rank + offset`. Do not launch this command with `torchrun`: the script spawns its own workers. Validation and checkpoint writing run on rank 0 while other workers wait. Variable-size distributed training batches stop at the shortest worker's epoch, and batches invalid on any worker are skipped by all workers. The current split requires more than 10,000 samples. Set `MASTER_PORT` if the default port 29500 is occupied.
+
+### Regression tests
+
+```bash
+uv run --extra test python -m pytest -q
+```
+
+The tests cover README commands, single-query conditioning, worker/device mapping, and checkpoint/validation behavior. The three `real_two_process` tests use CPU Gloo and require local inter-process networking; they do not replace validation on multiple CUDA GPUs. To run only tests that do not need networking:
+
+```bash
+uv run --extra test python -m pytest -q -k "not real_two_process"
+```
 
 ## Contributing
 

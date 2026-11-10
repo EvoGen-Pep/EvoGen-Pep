@@ -97,7 +97,8 @@ def fill_non_query_msa(msa_tokens, model, penalty_value=2, device='cuda'):
     with torch.no_grad():
         for x, y in tqdm(coords,desc="Filling non-query rows",position=2, leave=False):
             preds = model(msa.unsqueeze(0))  # expect (1, N, L, K)
-            p = preds[0, x, y, :]
+            # Exclude mask/padding/control tokens when synthesizing homologs.
+            p = preds[0, x, y, :tokenizer.K]
             probs = F.softmax(p, dim=-1)
             pen = torch.ones_like(probs)
             pen[-1] += penalty_value
@@ -115,11 +116,16 @@ def condition_generate_msa(path_to_msa, model,
     tokenizer = Tokenizer()
     mask_id = tokenizer.mask_id
 
+    if n_sequences < 2:
+        raise ValueError("Conditional generation requires n_sequences >= 2 to retain query context.")
     msa_arr, actual_n = subsample_msa(path_to_msa, n_sequences, seq_length, selection_type)
     msa_t = torch.tensor(msa_arr, dtype=torch.long, device=device)
+    if actual_n == 0:
+        raise ValueError("The input MSA must contain a non-gap query sequence.")
 
-    if fill and (actual_n < n_sequences or (msa_t[1:] == mask_id).any()):
-    # if actual_n < n_sequences or (msa_t[1:] == mask_id).any():
+    # With a single query, mask-only rows carry no sequence information. Fill
+    # them while the original query is still visible, even when fill=False.
+    if (actual_n == 1 or fill) and (msa_t[1:] == mask_id).any():
         msa_t = fill_non_query_msa(msa_t, model, penalty_value, device)
 
     msa_t[0] = mask_id

@@ -10,7 +10,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.optim import Adam
 from torch.optim.lr_scheduler import LambdaLR
 from evodiff.utils import Tokenizer
-from sequence_models.esm import MSATransformer
+from evogen_p.model.pretrained import MSATransformer
 from sequence_models.constants import MSA_ALPHABET, MSA_PAD, MASK
 from sequence_models.losses import MaskedCrossEntropyLossMSA
 from evodiff.metrics import MaskedAccuracyMSA
@@ -95,8 +95,10 @@ def init_MSA_OA_DM_MAXSUB(config_path: str, checkpoint_path: str, device, rank, 
     # collater = MSAAbsorbingCollater(alphabet=MSA_ALPHABET)
     scheme = 'mask'
     model = model.to(device)
+    from evogen_p.model.utils import freeze_model_layers
+    model = freeze_model_layers(model, args.freeze_layers)
     if args.gpus > 1:
-        model = DDP(model, device_ids=[rank + args.offset], output_device=rank + args.offset)
+        model = DDP(model, device_ids=[device.index], output_device=device.index)
     optimizer = Adam(model.parameters(), lr=config['lr'])
     if args.decay:
         scheduler = LambdaLR(optimizer, transformer_lr(config['warmup']) if args.decay else warmup(config['warmup']))
@@ -108,8 +110,8 @@ def init_MSA_OA_DM_MAXSUB(config_path: str, checkpoint_path: str, device, rank, 
     return model, optimizer, scheduler, scaler, loss_fn, accu_fn
 
 def init_distributed(args, rank):
-    os.environ['MASTER_ADDR'] = 'localhost'
-    os.environ['MASTER_PORT'] = '29500'
+    os.environ.setdefault('MASTER_ADDR', 'localhost')
+    os.environ.setdefault('MASTER_PORT', '29500')
     dist.init_process_group(backend='nccl', init_method='env://', world_size=args.gpus, rank=rank)
 
 
@@ -126,7 +128,7 @@ def init_model_components(config, args, device, rank, padding_idx):
         mask_idx=MSA_ALPHABET.index(MASK)
     ).to(device)
     if args.gpus > 1:
-        model = DDP(model, device_ids=[rank + args.offset], output_device=rank + args.offset)
+        model = DDP(model, device_ids=[device.index], output_device=device.index)
     optimizer = Adam(model.parameters(), lr=config['lr'])
     scheduler = LambdaLR(
         optimizer,
@@ -151,7 +153,7 @@ def step(model, batch, split, step_id, device, masking_idx, padding_idx,
         raise ValueError("Number of tokens is 0!")
     n_processed = input_mask.sum()
 
-    with amp.autocast(device_type="cuda", enabled=USE_AMP):
+    with amp.autocast(device_type=device.type, enabled=USE_AMP):
         outputs = model(src)
         # print(f"[Step {step_id}] outputs.requires_grad = {outputs.requires_grad}")
         ce_loss, nll_loss = loss_func(outputs, tgt, mask, nonpad_mask)
@@ -175,32 +177,6 @@ def step(model, batch, split, step_id, device, masking_idx, padding_idx,
             clip_grad_norm_(model.parameters(), clip)
             optimizer.step()
             scheduler.step()
-    # print(f"[Step {step_id}] loss={loss.item()}, mask.sum()={mask.sum().item()}, n_processed={n_processed.item()}")
-    # print(f"[Step {step_id}] scaler scale: {scaler.get_scale()}")
-
-    # Diagnostic report
-    # rank is not available here; should be passed if needed. For now, skip rank check.
-    # If needed, pass rank and args.
-    # To preserve diagnostic, assume rank=0 (single GPU) for now.
-    # In train_loop, pass rank and args if needed.
-    # But for now, keep original logic with rank=0.
-    # So, optionally, add rank and args to signature if diagnostics are needed.
-    # For now, add rank and args as optional parameters with defaults.
-    # But minimal change: keep as is.
-    # Let's add rank and args as parameters.
-    # But for now, skip, since train_loop will always pass rank=0 for single GPU.
-
-    # If step_id % 50 == 0 and rank == 0:
-    #     report = training_diagnostic_report(model)
-    #     with open(os.path.join(args.out_path, "hook.log"), "a") as f:
-    #         f.write(f"\n[Step {step_id}] Hook Diagnostic:\n")
-    #         for k, v in report['param_grad_status'].items():
-    #             f.write(f"{k}: {v}\n")
-
-    # if step_id == 0 and rank == 0:
-    #     print("output sample:", outputs[0, 0, :10])
-    #     print("loss value:", loss.item())
-
     if torch.isnan(loss):
         print("[NaN DETECTED] in loss!")
         print("src:", src)
@@ -228,179 +204,128 @@ def save_epoch_checkpoint(args, model, optimizer, scheduler, scaler, total_steps
     print(f'Checkpoint saved: {ckpt_path}')
 
 
+def validate_devices(args):
+    if args.gpus < 1 or args.offset < 0:
+        raise ValueError("--gpus must be positive and --offset must be nonnegative")
+    if torch.cuda.is_available():
+        if args.offset + args.gpus > torch.cuda.device_count():
+            raise ValueError("--offset + --gpus exceeds the number of visible CUDA devices")
+    elif args.gpus != 1 or args.offset != 0 or args.use_amp:
+        raise ValueError("Multiple GPUs, --offset and --use_amp require CUDA")
+
+
+def worker_device(rank, offset):
+    return torch.device(f"cuda:{rank + offset}" if torch.cuda.is_available() else "cpu")
+
+
+def _batches(loader, device, distributed):
+    sentinel = object()
+    iterator = iter(loader)
+    while True:
+        batch = next(iterator, sentinel)
+        available = batch is not sentinel
+        usable = available and batch is not None and bool(batch[2].sum() > 0)
+        flags = torch.tensor([int(available), int(usable)], device=device)
+        if distributed:
+            dist.all_reduce(flags, op=dist.ReduceOp.MIN)
+        if not flags[0].item():
+            break
+        if flags[1].item():
+            yield batch
+
+
 def epoch(model, e, split, current_step, current_tokens,
           dl_train, dl_valid, ds_train, args, config,
           optimizer, scheduler, scaler, clip,
-          loss_func, accu_func, masking_idx, padding_idx):
-    # rank and device are not available here; must be passed if needed.
-    # For now, get rank from args if possible.
-    rank = getattr(args, "rank", 0) if hasattr(args, "rank") else 0
-    USE_AMP = args.use_amp
-    device = torch.device(f'cuda:{rank}' if torch.cuda.is_available() else 'cpu')
+          loss_func, accu_func, masking_idx, padding_idx, *, rank, device):
+    """Return successful step count and cumulative token count."""
+    if split not in ('train', 'valid'):
+        raise ValueError(f"Unsupported split: {split}")
     if split == 'valid' and rank != 0:
         return 0, current_tokens
-    start_time = datetime.now()
-    if split == 'train':
-        loader = dl_train
-        split_label = 'Training:'
-    elif split == 'valid':
-        loader = dl_valid
-        split_label = 'Validating:'
-    else:
-        split_label = "Testing:"
+    # Rank-zero validation must bypass DDP forward hooks/collectives.
+    active_model = model.module if split == 'valid' and isinstance(model, DDP) else model
+    previous_mode = active_model.training
+    active_model.train(split == 'train')
+    try:
+        with torch.set_grad_enabled(split == 'train'):
+            return _epoch(active_model, e, split, current_step, current_tokens,
+                          dl_train, dl_valid, ds_train, args, config,
+                          optimizer, scheduler, scaler, clip, loss_func, accu_func,
+                          masking_idx, padding_idx, rank=rank, device=device)
+    finally:
+        active_model.train(previous_mode)
 
-    ardm_losses, nll_losses, accus, ns, num_seqs = [], [], [], [], []
-    chunk_time = datetime.now()
-    weight_chunk_time = datetime.now()
-    n_seen = 0
+
+def _epoch(model, e, split, current_step, current_tokens,
+           dl_train, dl_valid, ds_train, args, config,
+           optimizer, scheduler, scaler, clip,
+           loss_func, accu_func, masking_idx, padding_idx, *, rank, device):
+    distributed = split == 'train' and dist.is_initialized() and dist.get_world_size() > 1
+    loader = dl_train if split == 'train' else dl_valid
+    if loader is None:
+        return 0, current_tokens
+    chunk_time = weight_chunk_time = datetime.now()
+    totals = [0.0] * 5
+    steps = 0
     tokens_trained = current_tokens
-    n_total = len(ds_train) if split == 'train' else len(dl_valid.dataset) if hasattr(dl_valid, "dataset") else 0
-
-    for i, batch in enumerate(loader):
-        if batch is None:
-            print("Batch is None, skipping...")
-            continue
-        step_id = current_step + i
-        ardm_loss, nll_loss, new_accu, new_n, new_seqs, new_processed = step(
-            model, batch, split, step_id, device, masking_idx, padding_idx,
-            loss_func, accu_func, optimizer, scheduler, scaler, clip, USE_AMP
-        )
-
-        if args.gpus > 1 and torch.distributed.is_initialized():
-            dist.reduce(ardm_loss, 0, op=dist.ReduceOp.SUM)
-            dist.reduce(nll_loss, 0, op=dist.ReduceOp.SUM)
-            dist.reduce(new_accu, 0, op=dist.ReduceOp.SUM)
-            dist.reduce(new_n, 0, op=dist.ReduceOp.SUM)
-            dist.reduce(new_seqs, 0, op=dist.ReduceOp.SUM)
-
-        ardm_losses.append(ardm_loss.item())
-        nll_losses.append(nll_loss.item())
-        accus.append(new_accu.item())
-        ns.append(new_n.item())
-        num_seqs.append(new_seqs.item())
-        n_seen += new_seqs.item()
-        total_n = sum(ns)
-        rloss_ardm = sum(ardm_losses) / total_n
-        rloss_nll = sum(nll_losses) / total_n
-        raccu = sum(accus) / total_n
-
+    for batch in _batches(loader, device, distributed):
+        values = step(model, batch, split, current_step + steps, device,
+                      masking_idx, padding_idx, loss_func, accu_func,
+                      optimizer, scheduler, scaler, clip, args.use_amp)
+        metrics = torch.stack([value.detach().to(dtype=torch.float64) for value in values])
+        if distributed:
+            dist.all_reduce(metrics, op=dist.ReduceOp.SUM)
+        loss, nll, accuracy, tokens, sequences, processed = metrics.tolist()
+        totals = [a + b for a, b in zip(totals, [loss, nll, accuracy, tokens, sequences])]
+        steps += 1
         if split == 'train':
-            nsteps = current_step + i + 1
-            tokens_trained += new_processed.item()
-        else:
-            nsteps = i
-
+            tokens_trained += processed
+        nsteps = current_step + steps
+        averages = [totals[j] / totals[3] for j in range(3)]
         if rank == 0:
-            print(f"{split_label} Epoch {e+1} Step {nsteps} ({n_seen}/{n_total}) "
-                  f"ardm_loss = {rloss_ardm:.4f}, nll_loss = {rloss_nll:.4f}, accu = {raccu:.4f}")
+            print(f"{split}: Epoch {e+1} Step {nsteps} loss={averages[0]:.4f} "
+                  f"nll={averages[1]:.4f} accuracy={averages[2]:.4f}")
+        if split != 'train':
+            continue
+        if rank == 0 and nsteps % args.log_freq == 0:
+            with open(os.path.join(args.out_path, 'metrics_train.csv'), 'a') as f:
+                f.write(','.join(map(str, [*averages, int(tokens_trained), nsteps, e])) + '\n')
 
-        if split == 'train':
-            if nsteps % args.log_freq == 0 and rank == 0:
-                with open(os.path.join(args.out_path, 'metrics_train.csv'), 'a') as f:
-                    f.write(','.join([str(rloss_ardm), str(rloss_nll), str(raccu),
-                                      str(int(tokens_trained)), str(nsteps), str(e)]))
-                    f.write('\n')
-            if args.checkpoint_freq is not None and datetime.now() - chunk_time > timedelta(minutes=args.checkpoint_freq) and rank == 0:
-                print('Saving checkpoint at step', nsteps)
-                with torch.no_grad():
-                    ckpt_path = os.path.join(args.out_path, f'checkpoint{nsteps}.tar')
-                    torch.save({
-                        'step': nsteps,
-                        'tokens': tokens_trained,
-                        'model_state_dict': model.state_dict(),
-                        'optimizer_state_dict': optimizer.state_dict(),
-                        'scheduler_state_dict': scheduler.state_dict(),
-                        'scaler_state_dict': scaler.state_dict(),
-                        'epoch': e,
-                    }, ckpt_path)
-                # Run validation after checkpointing
-                _ = epoch(model, e, split='valid', current_step=nsteps, current_tokens=tokens_trained,
-                          dl_train=dl_train, dl_valid=dl_valid, ds_train=ds_train, args=args, config=config,
-                          optimizer=optimizer, scheduler=scheduler, scaler=scaler, clip=clip,
-                          loss_func=loss_func, accu_func=accu_func, masking_idx=masking_idx, padding_idx=padding_idx)
-                chunk_time = datetime.now()
-                weight_chunk_time = datetime.now()
-            elif args.step_save_freq is not None and nsteps % args.step_save_freq == 0 and rank == 0:
-                print(f'Saving checkpoint at step {nsteps} (step frequency: every {args.step_save_freq} steps)')
-                with torch.no_grad():
-                    ckpt_path = os.path.join(args.out_path, f'checkpoint{nsteps}.tar')
-                    torch.save({
-                        'step': nsteps,
-                        'tokens': tokens_trained,
-                        'model_state_dict': model.state_dict(),
-                        'optimizer_state_dict': optimizer.state_dict(),
-                        'scheduler_state_dict': scheduler.state_dict(),
-                        'scaler_state_dict': scaler.state_dict(),
-                        'epoch': e,
-                    }, ckpt_path)
-                # Run validation after step-based checkpointing
-                _ = epoch(model, e, split='valid', current_step=nsteps, current_tokens=tokens_trained,
-                          dl_train=dl_train, dl_valid=dl_valid, ds_train=ds_train, args=args, config=config,
-                          optimizer=optimizer, scheduler=scheduler, scaler=scaler, clip=clip,
-                          loss_func=loss_func, accu_func=accu_func, masking_idx=masking_idx, padding_idx=padding_idx)
-            elif args.weight_save_freq is not None and datetime.now() - weight_chunk_time > timedelta(minutes=args.weight_save_freq) and rank == 0:
-                print('Saving weights at step', nsteps)
-                with torch.no_grad():
-                    ckpt_path = os.path.join(args.out_path, f'checkpoint{nsteps}.tar')
-                    torch.save({
-                        'step': nsteps,
-                        'tokens': tokens_trained,
-                        'model_state_dict': model.state_dict(),
-                        'optimizer_state_dict': optimizer.state_dict(),
-                        'scheduler_state_dict': scheduler.state_dict(),
-                        'scaler_state_dict': scaler.state_dict(),
-                        'epoch': e,
-                    }, ckpt_path)
-                weight_chunk_time = datetime.now()
-    if split == 'valid' and rank == 0:
+        # Only rank 0 decides wall-clock triggers; broadcast before branching so
+        # every rank pauses at the same step for checkpointing and validation.
+        action = torch.zeros(1, dtype=torch.long, device=device)
+        if rank == 0:
+            now = datetime.now()
+            if ((args.checkpoint_freq is not None and
+                 now - chunk_time > timedelta(minutes=args.checkpoint_freq)) or
+                (args.step_save_freq is not None and nsteps % args.step_save_freq == 0)):
+                action[0] = 2
+            elif (args.weight_save_freq is not None and
+                  now - weight_chunk_time > timedelta(minutes=args.weight_save_freq)):
+                action[0] = 1
+        if distributed:
+            dist.broadcast(action, src=0)
+        if action.item():
+            if rank == 0:
+                torch.save({
+                    'step': nsteps, 'tokens': tokens_trained,
+                    'model_state_dict': model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'scheduler_state_dict': scheduler.state_dict(),
+                    'scaler_state_dict': scaler.state_dict(), 'epoch': e,
+                }, os.path.join(args.out_path, f'checkpoint{nsteps}.tar'))
+                if action.item() == 2:
+                    epoch(model, e, 'valid', nsteps, tokens_trained,
+                          dl_train, dl_valid, ds_train, args, config,
+                          optimizer, scheduler, scaler, clip, loss_func, accu_func,
+                          masking_idx, padding_idx, rank=rank, device=device)
+            if distributed:
+                dist.barrier()
+            weight_chunk_time = datetime.now()
+            if action.item() == 2:
+                chunk_time = weight_chunk_time
+    if split == 'valid' and rank == 0 and steps:
         with open(os.path.join(args.out_path, 'metrics.csv'), 'a') as f:
-            f.write(','.join([str(rloss_ardm), str(rloss_nll), str(raccu),
-                              str(int(current_tokens)), str(current_step), str(e)]))
-            f.write('\n')
-        print('Validation complete in', datetime.now() - start_time)
-    print('Epoch complete in', datetime.now() - start_time)
-    return i, tokens_trained
-
-
-# def train_loop(gpu, args):
-#     rank = gpu
-#     device = torch.device(f'cuda:{gpu}' if torch.cuda.is_available() else 'cpu')
-#     if torch.cuda.is_available():
-#         torch.cuda.set_device(device)
-#     if args.gpus > 1:
-#         init_distributed(args, rank)
-#     with open(args.config_path, 'r') as f:
-#         config = json.load(f)
-
-#     dataset, ds_train, ds_valid, dl_train, dl_valid, padding_idx, masking_idx, gap_idx, collater, tokenizer = \
-#         prepare_dataset(args, config, rank)
-
-#     model, optimizer, scheduler, scaler, loss_func, accu_func = init_model_components(
-#         config, args, device, rank, padding_idx
-#     )
-#     initial_epoch = 0
-#     total_steps = 0
-#     total_tokens = 0
-#     if rank == 0:
-#         with open(args.config_path, 'r') as f_from:
-#             with open(os.path.join(args.out_path, "config.json"), "w") as f_to:
-#                 f_to.write(f_from.read())
-#     n_parameters = sum(p.numel() for p in model.parameters())
-#     if rank == 0:
-#         print(f'{n_parameters} model parameters')
-#     for e in range(initial_epoch, config['epochs']):
-#         print("Epoch:", e + 1, "Rank:", rank)
-#         s, t = epoch(
-#             model, e, 'train', total_steps, total_tokens,
-#             dl_train, dl_valid, ds_train, args, config,
-#             optimizer, scheduler, scaler, config['clip'],
-#             loss_func, accu_func, masking_idx, padding_idx
-#         )
-#         total_steps += s
-#         total_tokens += t
-
-#         if rank == 0:
-#             save_epoch_checkpoint(args, model, optimizer, scheduler, scaler, total_steps, total_tokens, e+1)
-
-
-
+            f.write(','.join(map(str, [*averages, int(current_tokens), current_step, e])) + '\n')
+    return steps, tokens_trained
