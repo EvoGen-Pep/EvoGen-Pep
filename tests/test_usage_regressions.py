@@ -26,10 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize('script', ['unconditional_generator.py', 'conditional_generator.py', 'evo_designer.py'])
 def test_readme_generation_commands_parse(script, monkeypatch):
     blocks = re.findall(r'```bash\n(.*?)```', (ROOT / 'README.md').read_text(), re.S)
-    block = next(b for b in blocks if 'uv run ' + script in b)
+    block = next(b for b in blocks if 'python ' + script in b)
     command = block.strip().replace('\\\n', '')
     assert len(command.splitlines()) == 1, 'Missing shell continuation'
-    argv = shlex.split(command)[3:]
+    argv = shlex.split(command)[2:]
     module = importlib.import_module(script[:-3])
     class Parsed(Exception):
         pass

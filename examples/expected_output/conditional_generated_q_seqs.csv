@@ -1,0 +1,2 @@
+sequence_id,filename,depth,ref_seq,ref_len,amino_acid_sequence,seq_len
+seq_1,EXAMPLE.a3m,9,HKTDSFVGLM,10,HKTDFFVGIL,10
